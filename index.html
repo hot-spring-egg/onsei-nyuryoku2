@@ -16,6 +16,8 @@
    <link rel="preconnect" href="https://fonts.googleapis.com">
    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+   <!-- 漢字→ひらがな変換用の形態素解析（kuromoji.js、辞書はリポジトリ内に同梱） -->
+   <script src="lib/kuromoji/kuromoji.js"></script>
    <style>
        body {
            font-family: 'Inter', 'Noto Sans JP', sans-serif;
@@ -432,7 +434,9 @@
 
            // 固定設定（利用者による変更は想定しない）
            const BREAK_RULE = 'comma_and_pause'; // 読点「、」と言葉の切れ目で改行
-           const PAUSE_MS = 800;                 // 切れ目と判定する無音時間（0.8秒）
+           const PAUSE_MS = 400;                 // 切れ目と判定する無音時間（0.4秒・テンポの速い会話向け）
+           const MAX_CHARS = 20;                 // 話し続けても、この文字数で確定して改行
+           const HIRAGANA_ONLY = true;           // すべてひらがなで表示（聞き取った音のとおり）
            const LINE_SEPARATOR = '\n\n';        // 区切りは1行空ける
 
 
@@ -499,6 +503,55 @@
 
            function applyDictionary(text) {
                return dictionary.reduce((t, [from, to]) => t.split(from).join(to), text);
+           }
+
+
+           /**
+            * ひらがな変換（kuromoji.js で読みを取得）
+            * 音声認識エンジンは漢字で返すため、聞き取った音のとおりの読みに戻して表示する
+            * 辞書の読み込み中（初回数秒）は、カタカナだけひらがなにして表示する
+            */
+           let tokenizer = null;
+           const kanaCache = new Map();
+
+
+           if (HIRAGANA_ONLY && window.kuromoji) {
+               kuromoji.builder({ dicPath: 'lib/kuromoji/dict/' }).build((err, t) => {
+                   if (err) {
+                       console.warn('kuromoji の読み込みに失敗:', err);
+                       return;
+                   }
+                   tokenizer = t;
+               });
+           }
+
+
+           function kataToHira(s) {
+               return s.replace(/[ァ-ヶ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+           }
+
+
+           function toHiragana(text) {
+               if (!tokenizer) return kataToHira(text);
+               if (kanaCache.has(text)) return kanaCache.get(text);
+               const out = tokenizer.tokenize(text).map(tok => {
+                   // 漢字を含む語だけ読みに置き換え（英数字や記号はそのまま）
+                   const useReading = tok.reading && tok.reading !== '*' && /[一-鿿々]/.test(tok.surface_form);
+                   return kataToHira(useReading ? tok.reading : tok.surface_form);
+               }).join('');
+               if (kanaCache.size > 500) kanaCache.clear();
+               kanaCache.set(text, out);
+               return out;
+           }
+
+
+           // 表示用の文字に変換（単語登録 → ひらがな化 → 単語登録）
+           function toDisplayText(text) {
+               let t = applyDictionary(text);
+               if (HIRAGANA_ONLY) {
+                   t = applyDictionary(toHiragana(t));
+               }
+               return t;
            }
 
 
@@ -647,7 +700,7 @@
            function formatRecognizedText(text) {
                const rule = BREAK_RULE;
                const sep = getSeparator();
-               let formatted = applyDictionary(text.trim());
+               let formatted = toDisplayText(text.trim());
                if (!formatted) return '';
 
 
@@ -680,7 +733,7 @@
            function updateInterimText(text) {
                const rule = BREAK_RULE;
                const sep = getSeparator();
-               let displayInterim = applyDictionary(text);
+               let displayInterim = toDisplayText(text);
 
 
                // 話している最中でも読点「、」や句点「。」が入ったら即座に改行表示
@@ -847,15 +900,19 @@
                            } else {
                                // 確定時に認識内容が修正された → 早めに確定した行を正しい文字に差し替え
                                const commits = commitsFor[i] || [];
-                               const c = commits[0];
-                               if (commits.length === 1 && c.indices.length === 1 &&
-                                   c.span.isConnected && c.span.textContent === c.formatted) {
+                               const replaceable = commits.length > 0 && commits.every(c =>
+                                   c.indices.length === 1 && c.span.isConnected && c.span.textContent === c.formatted);
+                               if (replaceable) {
                                    const fixed = formatRecognizedText(transcript);
                                    if (fixed) {
-                                       c.span.textContent = fixed;
-                                       c.formatted = fixed;
+                                       commits[0].span.textContent = fixed;
+                                       commits[0].formatted = fixed;
+                                       commits.slice(1).forEach(c => c.span.remove());
                                        updateCharCount();
                                    }
+                               } else {
+                                   // 差し替えできない場合も、続きの部分は取りこぼさない
+                                   appendFinalText(transcript.slice(consumed.length));
                                }
                            }
                            delete consumedText[i];
@@ -874,7 +931,10 @@
                    const interimTranscript = interimParts.map(p => p.part).join('');
 
 
-                   if (interimTranscript.trim()) {
+                   if (MAX_CHARS > 0 && interimTranscript.trim().length >= MAX_CHARS) {
+                       // 話し続けていても一定の長さで確定（テンポの速い会話向け）
+                       commitInterimEarly();
+                   } else if (interimTranscript.trim()) {
                        updateInterimText(interimTranscript);
                        schedulePauseBreak();
                    } else {
